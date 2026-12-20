@@ -26,7 +26,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # CTranslate2 Hack для локального инференса
 # ---------------------------------------------------------------------------
-_CT2_LIB_DIR = Path(os.environ.get("CTRANSLATE2_LIB_DIR", "/home/unitree/AgroBot/build_deps/ctranslate2_cuda_install/lib"))
+_CT2_LIB_DIR = Path(os.environ.get("CTRANSLATE2_LIB_DIR", str(Path(__file__).resolve().parent / "runtimes" / "ctranslate2" / "lib")))
 _CT2_LIB = _CT2_LIB_DIR / "libctranslate2.so.4"
 if _CT2_LIB.exists():
     try:
@@ -55,6 +55,7 @@ class WhisperBackend:
             device=device,
             compute_type=compute_type,
             download_root=download_root,
+            local_files_only=True,
         )
 
     def transcribe(self, audio_array: np.ndarray, language: Optional[str] = None) -> Tuple[str, str]:
@@ -193,7 +194,8 @@ class GigaSTTBackend:
             str(Path(__file__).resolve().parent / "models" / "gigastt"),
         )
         self.model_dir = Path(os.path.expanduser(model_dir)).resolve()
-        self.model_dir.mkdir(parents=True, exist_ok=True)
+        if not self.model_dir.is_dir():
+            raise STTEngineError("Missing local GigaSTT model directory: {}".format(self.model_dir))
 
         variant = os.environ.get("VOICE_ENGINE_GIGASTT_MODEL_VARIANT", "rnnt").strip()
         if variant:
@@ -265,7 +267,7 @@ class STTEngine:
     @classmethod
     def supported_tts_languages(cls) -> Tuple[str, ...]:
         backend = os.environ.get("VOICE_ENGINE_STT_BACKEND", "whisper").strip().lower()
-        if backend == "gigastt":
+        if backend == "gigastt" or os.environ.get("VOICE_ENGINE_STT_LANGUAGE", "ru") == "ru":
             return ("ru",)
         return tuple(sorted(set(cls._WHISPER_TO_XTTS_LANG_MAP.values())))
 

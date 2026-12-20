@@ -45,12 +45,20 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Импорт модулей проекта
 # ---------------------------------------------------------------------------
+from runtime_config import configure
+configure()
+
 from audio_io import AudioListener, AudioPlayer, LocalAudioPlayer
 from llm_engine import LLMEngine
-from semantic_cache import SemanticCache
+from knowledge_base import KnowledgeBase, EmptyConversationCache
 from stt_engine import STTEngine
 from tts_engine import TTSEngine
-from g1_greeting_gestures import G1GestureController
+class G1GestureController:
+    """Voice-only no-op. Original motion code remains separate and unused."""
+    def __init__(self, **kwargs):
+        pass
+    def start(self, gesture_name):
+        return None
 import re
 
 # ---------------------------------------------------------------------------
@@ -101,12 +109,7 @@ log = logging.getLogger("VoiceAssistant")
 # Функция анализа сцены
 # ---------------------------------------------------------------------------
 
-sys.path.append("/home/unitree/agrohub_cloud")
-try:
-    from analyze_for_tts import analyze_for_tts
-except ImportError:
-    analyze_for_tts = None
-    log.warning("Модуль analyze_for_tts не найден. Команда 'Анализ' не будет работать.")
+analyze_for_tts = None  # no external perception server in the offline profile
 
 # ---------------------------------------------------------------------------
 # Константы
@@ -466,8 +469,7 @@ class VoiceAssistant:
         if not whisper_model:
             for candidate in (
                 PROJECT_DIR / "models" / "whisper_small",
-                Path("/home/unitree/AgroBot/models/whisper_small"),
-                Path("/home/unitree/agrobot/AgroHub/models/whisper_small"),
+                
             ):
                 if (candidate / "model.bin").exists():
                     whisper_model = str(candidate)
@@ -486,22 +488,15 @@ class VoiceAssistant:
             compute_type=stt_compute_type,
             download_root=str(PROJECT_DIR / "models" / "faster_whisper"),
         )
-        self.cache = SemanticCache(
-            index_path=PROJECT_DIR / "semantic_cache_index.faiss",
-            mapping_path=PROJECT_DIR / "semantic_cache_mapping.pkl",
-            similarity_threshold=SEMANTIC_CACHE_THRESHOLD,
-            keyword_fallback_mode="off",
-        )
-        self.kb_cache = SemanticCache(
-            index_path=PROJECT_DIR / "kb_index.faiss",
-            mapping_path=PROJECT_DIR / "kb_mapping.pkl",
-            similarity_threshold=0.9,
-            keyword_fallback_mode="topic",
-        )
+        # The approved JSON is the only active knowledge source. The original
+        # pickle/index are archived and can never override it. The dialogue
+        # cache remains available in the original module but is disabled here.
+        self.cache = EmptyConversationCache()
+        self.kb_cache = KnowledgeBase(PROJECT_DIR / "kb_dump.json")
         
         llm_model_path = os.environ.get(
             "VOICE_ENGINE_LLM_MODEL",
-            str(PROJECT_DIR / "models" / "Qwen2.5-7B-Instruct-Q4_K_M.gguf"),
+            str(PROJECT_DIR / "models" / "qwen3_5_4b" / "Qwen3.5-4B-Instruct-Q4_K_M.gguf"),
         )
         self.llm = LLMEngine(
             model_path=llm_model_path,
@@ -527,6 +522,7 @@ class VoiceAssistant:
         # в каждой итерации своего цикла.
         self._interrupted = threading.Event()
         self._running = False
+        self._closed = False
 
         CACHE_WAV_DIR.mkdir(parents=True, exist_ok=True)
         CACHE_ANALYZ_WAV_DIR.mkdir(parents=True, exist_ok=True)
@@ -550,9 +546,9 @@ class VoiceAssistant:
         log.info("--> Прогрев движков...")
 
         warmups = (
-            ("STT", self.stt.warmup, 20.0),
-            ("CACHE", self.cache.warmup, 10.0),
-            ("TTS", self.tts.warmup, 15.0),
+            ("STT", self.stt.warmup, float(os.environ.get("VOICE_ENGINE_STT_WARMUP_TIMEOUT", "60"))),
+            ("KB", self.kb_cache.warmup, float(os.environ.get("VOICE_ENGINE_CACHE_WARMUP_TIMEOUT", "180"))),
+            ("TTS", self.tts.warmup, float(os.environ.get("VOICE_ENGINE_TTS_WARMUP_TIMEOUT", "90"))),
         )
         for name, fn, timeout_s in warmups:
             start = time.perf_counter()
@@ -560,9 +556,9 @@ class VoiceAssistant:
                 await asyncio.wait_for(loop.run_in_executor(self.executor, fn), timeout=timeout_s)
                 log.info("--> Warmup %s завершён за %.2f с", name, time.perf_counter() - start)
             except asyncio.TimeoutError:
-                log.error("Warmup %s превысил %.1f с — продолжаю запуск без ожидания", name, timeout_s)
+                raise RuntimeError("Warmup {} timed out after {} s".format(name, timeout_s))
             except Exception as exc:
-                log.error("Warmup %s ошибка: %s — продолжаю запуск", name, exc)
+                raise RuntimeError("Warmup {} failed".format(name)) from exc
 
         log.info("--> Все движки готовы к работе")
 
@@ -684,10 +680,13 @@ class VoiceAssistant:
                              финального слияния wav и сохранения в кэш)
         """
         loop = asyncio.get_event_loop()
+        cancelled = False
 
         try:
 
-            gen = custom_generator if custom_generator is not None else self.llm.generate_stream(text, lang_code)
+            import edu_speech
+            gen = custom_generator if custom_generator is not None else edu_speech.utterances(
+                self.llm.generate_stream(text, lang_code), ENABLE_STREAMING)
 
             while True:
                 # --- Проверка прерывания ---
@@ -743,6 +742,7 @@ class VoiceAssistant:
                     log.debug("Worker-TTS: wav помещён в очередь (%s)", wav_path)
 
         except asyncio.CancelledError:
+            cancelled = True
             log.info("Worker-TTS: задача отменена")
             raise
 
@@ -753,8 +753,9 @@ class VoiceAssistant:
             # --- Отправляем sentinel в любом случае ---
             # Это КРИТИЧНО: Worker-2 ждёт sentinel, чтобы выйти из своего цикла.
             # Без sentinel Worker-2 зависнет на queue.get() навсегда.
-            await wav_queue.put(_QUEUE_SENTINEL)
-            log.debug("Worker-TTS: sentinel отправлен в очередь")
+            if not cancelled:
+                await wav_queue.put(_QUEUE_SENTINEL)
+                log.debug("Worker-TTS: sentinel отправлен в очередь")
 
     # -----------------------------------------------------------------------
     # Worker-2: воспроизведение аудио
@@ -791,10 +792,7 @@ class VoiceAssistant:
         try:
             while True:
                 # --- Проверка прерывания ДО чтения из очереди ---
-                if self._interrupted.is_set():
-                    log.info("--> Worker-Player: прерывание, прекращаем воспроизведение")
-                    _drain_queue(wav_queue)
-                    break
+                # On interruption the producer ends; drain outstanding items until sentinel.
 
                 try:
                     item = await asyncio.wait_for(wav_queue.get(), timeout=0.1)
@@ -808,6 +806,10 @@ class VoiceAssistant:
                     break
 
                 wav_path, g_name = item
+                if self._interrupted.is_set():
+                    _cleanup_temp_wavs([wav_path])
+                    wav_queue.task_done()
+                    continue
                 
                 if g_name:
                     self.gestures.start(g_name) 
@@ -924,7 +926,7 @@ class VoiceAssistant:
         # maxsize=0 означает неограниченный размер. Это безопасно, т.к.:
         #   а) TTS медленнее плеера (не накопится много элементов)
         #   б) Мы хотим, чтобы TTS не ждал плеера (полный оверлап)
-        wav_queue: asyncio.Queue = asyncio.Queue()
+        wav_queue: asyncio.Queue = asyncio.Queue(maxsize=8)
 
         watchdog_stop = asyncio.Event()
  
@@ -951,9 +953,7 @@ class VoiceAssistant:
                         break
                     
                     wav_path, g_name = item
-                    if g_name:
-                        self.gestures.start(g_name)
-                        
+                    _cleanup_temp_wavs([wav_path])
                     wav_queue.task_done()
             player_task = asyncio.ensure_future(_dummy_player())
 
@@ -964,6 +964,8 @@ class VoiceAssistant:
             tts_task.cancel()
             player_task.cancel()
             await asyncio.gather(tts_task, player_task, return_exceptions=True)
+            _drain_queue(wav_queue)
+            _cleanup_temp_wavs(played_wavs)
             raise
 
         finally:
@@ -981,6 +983,7 @@ class VoiceAssistant:
 
         if not played_wavs:
             log.warning("Конвейер завершён, но wav-файлов нет — ничего не сохраняем")
+            self.is_analiz = False
             return
 
         if not save_to_cache or not SAVE_AUDIO_CACHE:
@@ -1046,6 +1049,10 @@ class VoiceAssistant:
           4a. кэш-хит  → play(cached_wav)
           4b. кэш-промах → _run_streaming_pipeline()
         """
+        import edu_speech
+        mode = os.environ.get("VOICE_EDU_MODE", "voice")
+        if mode != "voice":
+            return await edu_speech.special_mode(self, mode, log, MAX_HISTORY_TURNS, ENABLE_CONTEXT)
         await self._warmup_all()
 
         self._running = True
@@ -1058,7 +1065,7 @@ class VoiceAssistant:
         # --- Стартовая фраза Кузьмича ---
         # =========================================================
         startup_path = str(Path(tempfile.gettempdir()) / f"startup_{uuid.uuid4().hex}.wav")
-        startup_text = "Ну всё, лампы прогрелись, моторы готовы. Чего стоим? Я готов, говорите, только четко и не бормочите."
+        startup_text = edu_speech.STARTUP
         log.info("Синтезирую временную стартовую фразу...")
         try:
             await loop.run_in_executor(
@@ -1119,7 +1126,7 @@ class VoiceAssistant:
                     "okay", "mm-hmm", "yeah", "you", "thank you", "thanks", "окей", "да", "нет"
                 ]
                 
-                if any(h in query_lower for h in hallucinations) or query_lower in exact_hallucinations or len(query) < 3:
+                if (self.stt.backend_type == "whisper" and (any(h in query_lower for h in hallucinations) or query_lower in exact_hallucinations)) or len(query) < 2:
                     log.info("Поймана галлюцинация Whisper: «%s» — игнорируем", query)
                     continue
                 # ---------------------------------
@@ -1132,14 +1139,14 @@ class VoiceAssistant:
 
                 if USE_TRIGGERS:
                     stop_words = [
-                        "stop", "top", "стоп", "топ",
+                        STOP_WORD, "stop", "top", "топ",
                     ]
                     if any(h in clean_words for h in stop_words):
                         log.info("--> Команда СТОП. Переход в спящий режим.")
                         self.llm.clear_history()
                         self.is_awake = False
                         continue
-                    if "привет" in clean_words:
+                    if WAKEUP_WORD in clean_words:
                         log.info("--> Команда ПРИВЕТ. Переход в активный режим.")
                         self.is_awake = True
                     if "поздоровайся" in clean_words:
@@ -1148,14 +1155,7 @@ class VoiceAssistant:
                         self.is_analiz = True 
                         
                         def greeting_gen():
-                            yield "[жест: tolk] Здравствуйте, уважаемые представители Министерства сельского хозяйства!"
-                            yield "Меня зовут Кузьмич,и я — главный «цифровой сотрудник» команды студентов агрохакатона на Истринской сыроварне."
-                            yield "Пока мои создатели изучают ремесленные традиции сыроделия, я занимаюсь тем, что умею лучше всего:"
-                            yield "анализирую процессы, автоматизирую рутину, собираю данные и помогаю принимать точные технологические решения."
-                            yield "Мы здесь, чтобы показать, как современные агротехнологии могут работать рука об руку с вековыми традициями."
-                            yield "А я — живое доказательство того"
-                            yield "что будущее сельского хозяйства — за умными машинами и людьми, которые умеют ими управлять."
-                            yield "Спасибо, что вы с нами. Мы готовы к диалогу!"
+                            yield edu_speech.GREETING
 
                         try:
                             await self._run_streaming_pipeline(query, lang_code, custom_generator=greeting_gen())
@@ -1187,6 +1187,9 @@ class VoiceAssistant:
                     "alice", "analize", "analyce", "аналис", 
                     "аналайс", "аналайз",
                 ]
+                if any(h in clean_words for h in analyze_words) and analyze_for_tts is None:
+                    await self._run_streaming_pipeline(query, lang_code, custom_generator=iter(["В автономном голосовом режиме анализ сцены отключён."]), save_to_cache=False)
+                    continue
                 if any(h in clean_words for h in analyze_words) and analyze_for_tts is not None:
                     self.is_analiz = True
                     log.info("--> Запуск анализа сцены...")
@@ -1217,10 +1220,17 @@ class VoiceAssistant:
                     except Exception as exc:
                         log.error("SemanticCache ошибка поиска: %s", exc)
 
+                if (isinstance(cache_result, dict) and cache_result.get("fact_id")
+                        and cache_result.get("response_text") and not self.is_analiz):
+                    try:
+                        await edu_speech.answer(self, cache_result, query, MAX_HISTORY_TURNS, ENABLE_CONTEXT, log)
+                    except Exception:
+                        log.exception("Не удалось озвучить ответ из базы знаний")
+                    continue
                 if cache_result is not None and not self.is_analiz:
                     cached_wav = cache_result.get("audio_path") if isinstance(cache_result, dict) else getattr(cache_result, "audio_path", cache_result)
                     response_text = cache_result.get("response_text", "") if isinstance(cache_result, dict) else ""
-                    if cached_wav:
+                    if response_text or (cached_wav and Path(cached_wav).is_file()):
                         speech_text = response_text.strip() if response_text else ""
                         if response_text:
                             gesture_match = re.search(r'\[жест:?\s*([^\]]+)\]', response_text, flags=re.IGNORECASE)
@@ -1239,7 +1249,8 @@ class VoiceAssistant:
                             except Exception as exc:
                                 log.error("Ошибка переозвучивания кэша: %s", exc)
                                 try:
-                                    await self._play(cached_wav)
+                                    if cached_wav and Path(cached_wav).is_file():
+                                        await self._play(cached_wav)
                                 except Exception as play_exc:
                                     log.error("Ошибка воспроизведения старого кэша: %s", play_exc)
                             finally:
@@ -1269,10 +1280,21 @@ class VoiceAssistant:
         except (KeyboardInterrupt, asyncio.CancelledError):
             log.info("Получен сигнал завершения")
         finally:
-            self._running = False
-            self.executor.shutdown(wait=False)
+            self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._running = False
+        try:
             self.listener.close()
-            log.info("Ассистент остановлен")
+        finally:
+            try:
+                self.executor.shutdown(wait=True)
+            finally:
+                self.llm.close()
+        log.info("Ассистент остановлен")
 
 
 # ===========================================================================
@@ -1302,7 +1324,9 @@ def _drain_queue(queue: asyncio.Queue) -> None:
     """
     while not queue.empty():
         try:
-            queue.get_nowait()
+            item = queue.get_nowait()
+            if item is not _QUEUE_SENTINEL:
+                _cleanup_temp_wavs([item[0]])
             queue.task_done()
         except asyncio.QueueEmpty:
             break
@@ -1345,6 +1369,8 @@ def main() -> None:
         asyncio.run(assistant.run())
     except KeyboardInterrupt:
         pass  # asyncio.run() сам обрабатывает Ctrl+C через CancelledError
+    finally:
+        assistant.close()
 
 
 if __name__ == "__main__":

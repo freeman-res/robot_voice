@@ -157,6 +157,9 @@ class SemanticCache:
         self._lock = threading.Lock()
 
         model_ref = self._resolve_model_ref(model_name)
+        if os.environ.get("VOICE_ENGINE_OFFLINE", "true").lower() == "true" and not Path(model_ref).is_dir():
+            raise FileNotFoundError("Local embedding model missing: {}".format(model_ref))
+        device = device or os.environ.get("VOICE_ENGINE_EMBEDDER_DEVICE", "cpu")
         
         if not hasattr(SemanticCache, "_shared_model"):
             logger.info("Загрузка модели эмбеддингов: %s", model_ref)
@@ -183,8 +186,7 @@ class SemanticCache:
             return env_model
         for candidate in (
             Path(__file__).resolve().parent / "models" / "sentence_transformer",
-            Path("/home/unitree/AgroBot-G1-Unified/models/sentence_transformer"),
-            Path("/home/unitree/agrobot/AgroHub/models/sentence_transformer"),
+
         ):
             if (candidate / "modules.json").exists():
                 return str(candidate)

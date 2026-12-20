@@ -1,168 +1,80 @@
 #!/usr/bin/env python3
-"""Runtime validation for KuzmichAI on Unitree G1 EDU."""
-
-from __future__ import annotations
-
-import json
-import ctypes
+"""Fail-fast, read-only preflight. No imports of heavy models by default."""
+import importlib.util
 import os
-import shutil
+import platform
 import sys
 from pathlib import Path
+from runtime_config import ROOT, configure
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
+def check(env=None):
+    env = configure() if env is None else configure(env)
+    errors = []
 
+    def file(path):
+        if not Path(path).is_file() or Path(path).stat().st_size == 0:
+            errors.append("Missing file: " + str(path))
 
-def preload_ctranslate2_runtime() -> None:
-    lib_dir = Path(os.environ.get("CTRANSLATE2_LIB_DIR", "/home/unitree/AgroBot/build_deps/ctranslate2_cuda_install/lib"))
-    lib_path = lib_dir / "libctranslate2.so.4"
-    if lib_path.exists():
+    def module(name):
         try:
-            ctypes.CDLL(str(lib_path), mode=ctypes.RTLD_GLOBAL)
-        except OSError:
-            pass
+            present = importlib.util.find_spec(name) is not None
+        except (ImportError, ModuleNotFoundError, ValueError):
+            present = False
+        if not present:
+            errors.append("Missing module: " + name)
 
-
-def ok(message: str) -> None:
-    print("[OK] " + message)
-
-
-def warn(message: str) -> None:
-    print("[WARN] " + message)
-
-
-def fail(message: str) -> None:
-    print("[FAIL] " + message)
-    raise SystemExit(1)
-
-
-def require_file(path: Path, label: str) -> None:
-    if not path.exists() or path.stat().st_size == 0:
-        fail("{} missing: {}".format(label, path))
-    ok("{}: {} ({:.1f} MB)".format(label, path, path.stat().st_size / 1024 / 1024))
-
-
-def main() -> None:
-    if sys.version_info[:2] != (3, 8):
-        warn("Expected Python 3.8 on robot, got {}".format(sys.version.split()[0]))
+    print("Runtime: {} / {} / Python {}".format(platform.system(), platform.machine(), platform.python_version()))
+    # No imports of untrusted model or SDK code; these checks do not prove inference.
+    for name in ("numpy", "scipy", "torch", "llama_cpp"):
+        module(name)
+    backend = env["VOICE_ENGINE_STT_BACKEND"]
+    if backend == "gigastt":
+        module("gigastt_uniffi")
+        model = Path(env["VOICE_ENGINE_GIGASTT_MODEL_DIR"])
+        for name in ("v3_rnnt_encoder_int8.onnx", "v3_rnnt_decoder.onnx", "v3_rnnt_joint.onnx", "v3_vocab.txt"):
+            file(model / name)
+    elif backend == "whisper":
+        module("faster_whisper")
+        file(Path(env.get("VOICE_ENGINE_WHISPER_MODEL", ROOT / "models" / "whisper_small")) / "model.bin")
     else:
-        ok("Python {}".format(sys.version.split()[0]))
-
-    llm_model = Path(os.environ.get("VOICE_ENGINE_LLM_MODEL", PROJECT_DIR / "models" / "Qwen2.5-7B-Instruct-Q4_K_M.gguf"))
-    require_file(llm_model, "LLM GGUF")
-
-    tts_backend = os.environ.get("VOICE_ENGINE_TTS", "silero").strip().lower()
-    if tts_backend == "silero":
-        try:
-            import silero  # noqa: F401
-            ok("Silero package import")
-        except Exception as exc:
-            warn("Silero import failed: {}. Install with: ./venv/bin/pip install silero".format(exc))
-    else:
-        require_file(PROJECT_DIR / "speaker.wav", "XTTS speaker reference")
-        xtts_dir = Path(os.environ.get("XTTS_MODEL_DIR", PROJECT_DIR / "models" / "xtts_v2"))
-        require_file(xtts_dir / "model.pth", "XTTS model")
-        require_file(xtts_dir / "config.json", "XTTS config")
-        require_file(xtts_dir / "vocab.json", "XTTS vocab")
-        require_file(xtts_dir / "speakers_xtts.pth", "XTTS speakers")
-        config = json.loads((xtts_dir / "config.json").read_text(encoding="utf-8"))
-        xtts_langs = set(config.get("languages") or [])
-        from stt_engine import STTEngine
-        required_langs = set(STTEngine.supported_tts_languages())
-        missing_xtts = sorted(required_langs - xtts_langs)
-        if missing_xtts:
-            warn("XTTS config does not list required languages: {}".format(missing_xtts))
-        else:
-            ok("XTTS covers all STT mapped languages: {}".format(sorted(required_langs)))
-
-    piper_bin = Path(os.environ.get("PIPER_BINARY", PROJECT_DIR / "piper" / "piper"))
-    require_file(piper_bin, "Piper binary")
-
-    from tts_engine import PIPER_MODEL_FILES
-    piper_dir = Path(os.path.expanduser(os.environ.get("PIPER_MODELS_DIR", "~/.local/share/piper")))
-    missing_piper = []
-    for name in PIPER_MODEL_FILES.values():
-        model_path = piper_dir / name
-        config_path = piper_dir / "{}.json".format(name)
-        if not model_path.exists() or model_path.stat().st_size == 0:
-            missing_piper.append(str(model_path))
-        if not config_path.exists() or config_path.stat().st_size == 0:
-            missing_piper.append(str(config_path))
-    if missing_piper:
-        warn("Missing Piper fallback voices: {}".format(missing_piper))
-    else:
-        ok("Piper fallback voices exist for all mapped languages")
-
-    stt_backend = os.environ.get("VOICE_ENGINE_STT_BACKEND", "whisper").strip().lower()
-    if stt_backend == "gigastt":
-        try:
-            import gigastt_uniffi  # noqa: F401
-            ok("GigaSTT package import")
-        except Exception as exc:
-            warn("GigaSTT import failed: {}. Install with: ./venv/bin/python -m pip install gigastt".format(exc))
-        gigastt_dir = Path(os.path.expanduser(os.environ.get("VOICE_ENGINE_GIGASTT_MODEL_DIR", PROJECT_DIR / "models" / "gigastt")))
-        if gigastt_dir.exists() and any(gigastt_dir.iterdir()):
-            ok("GigaSTT model directory: {}".format(gigastt_dir))
-        else:
-            warn("GigaSTT model directory is empty. Download these files into {}: v3_rnnt_encoder_int8.onnx, v3_rnnt_decoder.onnx, v3_rnnt_joint.onnx, v3_vocab.txt".format(gigastt_dir))
-    else:
-        whisper_candidates = [
-            Path(os.environ.get("VOICE_ENGINE_WHISPER_MODEL", "")),
-            PROJECT_DIR / "models" / "whisper_small",
-            Path("/home/unitree/AgroBot/models/whisper_small"),
-            Path("/home/unitree/agrobot/AgroHub/models/whisper_small"),
-        ]
-        whisper_local = next((p for p in whisper_candidates if p and (p / "model.bin").exists()), None)
-        if whisper_local:
-            ok("Local faster-whisper model: {}".format(whisper_local))
-        else:
-            warn("No local faster-whisper model found; STT may rely on external cache unless VOICE_ENGINE_WHISPER_MODEL is set")
-
-    embedder_candidates = [
-        Path(os.environ.get("VOICE_ENGINE_EMBEDDER_MODEL", "")),
-        PROJECT_DIR / "models" / "sentence_transformer",
-        Path("/home/unitree/AgroBot-G1-Unified/models/sentence_transformer"),
-        Path("/home/unitree/agrobot/AgroHub/models/sentence_transformer"),
-    ]
-    embedder_local = next((p for p in embedder_candidates if p and (p / "modules.json").exists()), None)
-    if embedder_local:
-        ok("Local sentence-transformer: {}".format(embedder_local))
-    else:
-        warn("No local sentence-transformer found; semantic cache may try online model resolution")
-
-    if shutil.which("sox"):
-        ok("sox found")
-    else:
-        fail("sox missing")
-
+        errors.append("Unsupported STT backend in tested voice profile: " + backend)
+    file(env["VOICE_ENGINE_LLM_MODEL"])
+    file(Path(env["VOICE_ENGINE_VAD_REPO"]) / "hubconf.py")
+    file(ROOT / "kb_dump.json")
     try:
-        import torch
-        ok("torch {} cuda={} cuda_version={}".format(torch.__version__, torch.cuda.is_available(), getattr(torch.version, "cuda", None)))
-        if not torch.cuda.is_available():
-            warn("XTTS will run on CPU unless a Jetson CUDA PyTorch build is installed")
-    except Exception as exc:
-        warn("torch import failed: {}".format(exc))
-
-    try:
-        preload_ctranslate2_runtime()
-        import ctranslate2
-        count = ctranslate2.get_cuda_device_count()
-        ok("ctranslate2 {} cuda_devices={}".format(ctranslate2.__version__, count))
-        if count < 1:
-            warn("faster-whisper will not use CUDA with current CTranslate2 package")
-    except Exception as exc:
-        warn("ctranslate2 import failed: {}".format(exc))
-
-    try:
-        from unitree_sdk2py.core.channel import ChannelFactoryInitialize  # noqa: F401
-        from unitree_sdk2py.g1.audio.g1_audio_client import AudioClient  # noqa: F401
-        ok("unitree_sdk2py AudioClient imports")
-    except Exception as exc:
-        warn("unitree_sdk2py audio imports failed: {}".format(exc))
-
-    print("Validation complete.")
+        from knowledge_base import load_dump
+        data, _ = load_dump(ROOT / "kb_dump.json")
+        print("[OK] Knowledge base: {} facts".format(len(data["facts"])))
+    except (ValueError, OSError) as exc:
+        errors.append("Invalid knowledge base: " + str(exc))
+    if env["VOICE_ENGINE_TTS"] == "silero":
+        file(env["VOICE_ENGINE_SILERO_MODEL_FILE"])
+        if env["VOICE_ENGINE_TTS_FALLBACK_PIPER"] not in ("0", "false"):
+            file(env.get("PIPER_BINARY", ROOT / "piper" / "piper"))
+    elif env["VOICE_ENGINE_TTS"] == "piper":
+        file(env.get("PIPER_BINARY", ROOT / "piper" / "piper"))
+    else:
+        errors.append("TTS backend not supported by voice preflight: " + env["VOICE_ENGINE_TTS"])
+    if env["VOICE_ENGINE_AUDIO"] == "g1":
+        if env.get("VOICE_EDU_USB_INPUT", "").strip():
+            module("sounddevice")
+        if env["VOICE_ENGINE_TTS_OUTPUT_SAMPLE_RATE"] != "16000":
+            errors.append("G1 audio output requires 16000 Hz")
+        module("unitree_sdk2py")
+        module("cyclonedds")
+    elif env["VOICE_ENGINE_AUDIO"] == "local":
+        module("sounddevice")
+    else:
+        errors.append("Unknown audio backend: " + env["VOICE_ENGINE_AUDIO"])
+    for error in errors:
+        print("[FAIL] " + error)
+    if errors:
+        print("Not ready: {} issue(s). No model, audio, or robot service was started.".format(len(errors)))
+        return 1
+    print("[OK] Files and package metadata found; actual model and audio smoke tests are still required.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(check())

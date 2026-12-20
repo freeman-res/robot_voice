@@ -1,15 +1,14 @@
-numpy
-sounddevice
-soundfile
-Cython
-packaging
-torch
-torchaudio
-faster-whisper
-nemo_toolkit[asr]
-sentence-transformers
-faiss-cpu
-TTS
-silero
-
-gigastt
+# Candidate versions for Python 3.8 / ARM64, not a validated target lock.
+# setup.sh requires a complete, hashed requirements.lock and wheelhouse.
+# torch must be the NVIDIA JetPack 5.1.x ARM64 wheel, not PyPI torch.
+numpy==1.24.4
+scipy==1.10.1
+gigastt==2.22.0
+faiss-cpu==1.8.0
+sentence-transformers==2.2.2
+transformers==4.40.2
+huggingface-hub==0.25.2
+# llama-cpp-python: select and build a revision supporting the exact Qwen GGUF,
+# CUDA 11.4 and aarch64; do not use unverified latest or auto-download.
+# unitree_sdk2py / cyclonedds: pinned compatible wheel or project-local SDK.
+# Optional backends separately: faster-whisper, sounddevice, Piper.

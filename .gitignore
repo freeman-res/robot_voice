@@ -40,3 +40,9 @@ semantic_cache_index.faiss
 # Backup archives
 *.zip
 *.tar.gz
+
+# Target-specific offline deployment
+wheelhouse/
+runtimes/
+.voice-runtime.pid
+.voice-runtime.lock

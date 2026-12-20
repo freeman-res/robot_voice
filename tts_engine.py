@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from pcm_tools import convert_samples, write_pcm16
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set
 
@@ -302,6 +303,9 @@ class TTSEngine:
     # ------------------------------------------------------------------ #
 
     def _ensure_system_tools(self) -> None:
+        # Default Silero at normal speech tempo uses the local Python resampler.
+        if self.backend == "silero" and abs(self.speech_tempo - 1.0) <= 1e-3 and not self.allow_piper_fallback:
+            return
         if subprocess.run(["which", "sox"], capture_output=True).returncode != 0:
             raise TTSEngineError("sox is not installed. Install: sudo apt install sox")
         if self.backend == "espeak":
@@ -416,13 +420,6 @@ class TTSEngine:
         except Exception as exc:
             raise TTSEngineError("PyTorch is required for Silero. Install dependencies in venv first.") from exc
 
-        try:
-            from silero import silero_tts
-        except ModuleNotFoundError as exc:
-            raise TTSEngineError("Silero package is not installed in this Python. Run: ./venv/bin/python -m pip install silero") from exc
-        except Exception as exc:
-            raise TTSEngineError("Silero import failed in {}: {}".format(__import__("sys").executable, exc)) from exc
-
         if self.silero_threads > 0:
             torch.set_num_threads(self.silero_threads)
 
@@ -433,13 +430,13 @@ class TTSEngine:
 
         try:
             logger.info("Loading Silero TTS model=%s speaker=%s on %s", self.silero_model_id, self.silero_speaker, device)
-            model, _ = silero_tts(language="ru", speaker=self.silero_model_id)
+            model_file = Path(os.environ.get("VOICE_ENGINE_SILERO_MODEL_FILE", str(PROJECT_DIR / "models" / "silero" / (self.silero_model_id + ".pt"))))
+            if not model_file.is_file():
+                raise FileNotFoundError("Local Silero model missing: {}".format(model_file))
+            model = torch.package.PackageImporter(str(model_file)).load_pickle("tts_models", "model")
         except Exception as exc:
             raise TTSEngineError(
-                "Silero model load failed. If this is the first run, download/check it manually with: "
-                "VOICE_ENGINE_TTS=silero ./venv/bin/python -c \"from tts_engine import TTSEngine; "
-                "t=TTSEngine(warmup_on_init=False); t.synthesize('Привет.', 'ru', '/tmp/silero_test.wav'); print('/tmp/silero_test.wav')\". "
-                "Original error: {}".format(exc)
+                "Silero local model load failed. Verify the model file, checksum and PyTorch compatibility: {}".format(exc)
             ) from exc
 
         model.to(torch.device(device))
@@ -527,6 +524,7 @@ class TTSEngine:
                 logger.info("  ok: %s", lang)
             except Exception as exc:
                 logger.warning("  failed: %s: %s", lang, exc)
+                raise TTSEngineError("TTS warmup failed") from exc
         tmp.unlink(missing_ok=True)
 
 
@@ -557,21 +555,24 @@ class TTSEngine:
                 kwargs.pop("put_yo_homo", None)
                 audio = model.apply_tts(**kwargs)
 
-        try:
-            import numpy as np
-            import soundfile as sf
-        except Exception as exc:
-            raise TTSEngineError("soundfile and numpy are required for Silero WAV output.") from exc
-
         if hasattr(audio, "detach"):
             audio = audio.detach().cpu().numpy()
         elif hasattr(audio, "cpu") and hasattr(audio, "numpy"):
             audio = audio.cpu().numpy()
 
-        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
-        sf.write(raw_wav, samples, self.silero_sample_rate)
-        self._convert_to_g1_wav(raw_wav, output_path)
-        Path(raw_wav).unlink(missing_ok=True)
+        if abs(self.speech_tempo - 1.0) <= 1e-3:
+            pcm = convert_samples(audio, self.silero_sample_rate, self.output_sample_rate,
+                                  self.norm_db, self.gain_db)
+            write_pcm16(output_path, pcm, self.output_sample_rate)
+        else:
+            # Optional legacy speed effect still requires a project-local SoX.
+            pcm = convert_samples(audio, self.silero_sample_rate, self.silero_sample_rate,
+                                  0.0, 0.0)
+            write_pcm16(raw_wav, pcm, self.silero_sample_rate)
+            try:
+                self._convert_to_g1_wav(raw_wav, output_path)
+            finally:
+                Path(raw_wav).unlink(missing_ok=True)
         return output_path
 
     # ------------------------------------------------------------------ #

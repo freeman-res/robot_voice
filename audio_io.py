@@ -80,6 +80,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
 
+from pcm_tools import read_g1_wav
 import numpy as np
 import torch
 
@@ -135,8 +136,8 @@ class AudioConfig:
     # --- Параметры UDP-мультикаста микрофона RockChip ---
     # Группа и порт фиксированы прошивкой G1 (см. официальные примеры
     # и community-проекты), обычно менять их не нужно.
-    mic_multicast_group: str = "239.168.123.161"
-    mic_multicast_port: int = 5555
+    mic_multicast_group: str = field(default_factory=lambda: os.environ.get("VOICE_ENGINE_MIC_MULTICAST_GROUP", "239.168.123.161"))
+    mic_multicast_port: int = field(default_factory=lambda: int(os.environ.get("VOICE_ENGINE_MIC_MULTICAST_PORT", "5555")))
     # IP локального сетевого интерфейса, которым машина смотрит в
     # внутреннюю сеть робота (обычно интерфейс до 192.168.123.161).
     # Если None — пытаемся определить автоматически, но лучше задать
@@ -193,6 +194,7 @@ class G1AudioClientWrapper:
         init_unitree_channel()
 
         self.client = None
+        self._recording_started = False
         if SDK_AVAILABLE:
             try:
                 client = AudioClient()
@@ -243,7 +245,9 @@ class G1AudioClientWrapper:
         if not self.client:
             return
         try:
-            self.client.StartRecording()
+            result = self.client.StartRecording()
+            code = result[0] if isinstance(result, tuple) else result
+            self._recording_started = code == 0
             logger.info("DDS/RPC: StartRecording() отправлен (best-effort).")
         except AttributeError:
             logger.debug("AudioClient.StartRecording() отсутствует в этой версии SDK — пропускаем.")
@@ -251,7 +255,7 @@ class G1AudioClientWrapper:
             logger.warning("StartRecording() вернул ошибку (не критично): %s", e)
 
     def stop_recording(self) -> None:
-        if not self.client:
+        if not self.client or not self._recording_started:
             return
         try:
             self.client.StopRecording()
@@ -295,6 +299,8 @@ class G1AudioClientWrapper:
             )
             return False
 
+        if sample_rate != 16000 or not audio_bytes or len(audio_bytes) % 2:
+            raise ValueError("G1 PlayStream requires PCM16 mono at 16000 Hz")
         total = len(audio_bytes)
         stream_name = os.environ.get("VOICE_ENGINE_PLAYSTREAM_NAME", "kuzmich")
         stream_id = str(int(time.time() * 1000))
@@ -313,6 +319,8 @@ class G1AudioClientWrapper:
             if ret_code != 0:
                 logger.error("PlayStream() вернул код %s на смещении %d/%d байт.", ret_code, offset, total)
                 return False
+            if offset + len(piece) < total:
+                time.sleep(len(piece) / 32000.0 * 0.8)
         return True
 
 
@@ -342,6 +350,7 @@ class MulticastMicReceiver:
         self.port = port
         self.local_ip = local_ip or self._detect_local_ip(multicast_group)
         self.recv_buf_size = recv_buf_size
+        self.source_ip = os.environ.get("VOICE_ENGINE_MIC_SOURCE_IP", "")
 
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
@@ -417,12 +426,12 @@ class MulticastMicReceiver:
         assert self._sock is not None
         while not self._stop_event.is_set():
             try:
-                data, _addr = self._sock.recvfrom(self.recv_buf_size)
+                data, addr = self._sock.recvfrom(self.recv_buf_size)
             except socket.timeout:
                 continue
             except OSError:
                 break
-            if not data:
+            if not data or len(data) % 2 or (self.source_ip and addr[0] != self.source_ip):
                 continue
             try:
                 self._queue.put_nowait(data)
@@ -602,7 +611,13 @@ class AudioListener:
 
         self._interrupt_voiced_run: int = 0
 
-        if local_mode:
+        external = os.environ.get("VOICE_EDU_USB_INPUT", "").strip()
+        if external and not local_mode:
+            from edu_speech import mic_device
+            mic_device = mic_device(external)
+            logger.info("Внешний вход sounddevice %s, выход G1", external)
+            self.local_mode = True
+        if self.local_mode:
             self.g1_audio = None
             self.mic = LocalMicSource(
                 sample_rate=self.cfg.sample_rate,
@@ -611,9 +626,9 @@ class AudioListener:
                 device=mic_device,
                 queue_maxsize=self.cfg.mic_queue_maxsize,
             )
-            logger.info("AudioListener инициализирован в ЛОКАЛЬНОМ режиме (микрофон ноутбука).")
+            logger.info("AudioListener: локальный источник звука.")
         else:
-            self.g1_audio = G1AudioClientWrapper()
+            self.g1_audio = (G1AudioClientWrapper() if os.environ.get("VOICE_ENGINE_MIC_CONTROL_RPC", "false").lower() == "true" else None)
 
             self.mic = MulticastMicReceiver(
                 multicast_group=self.cfg.mic_multicast_group,
@@ -631,7 +646,8 @@ class AudioListener:
     def _load_silero_vad(self) -> Tuple[Any, Any]:
         logger.info("Загрузка модели Silero-VAD v4...")
         model, utils = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad",
+            repo_or_dir=os.environ.get("VOICE_ENGINE_VAD_REPO", str(Path(__file__).resolve().parent / "models" / "silero_vad")),
+            source="local",
             model="silero_vad",
             force_reload=False,
             onnx=False,
@@ -712,7 +728,9 @@ class AudioListener:
                 if self._is_recording_phrase:
                     self._speech_buffer.append(frame)
 
-                if vad_event is not None and "end" in vad_event and self._is_recording_phrase:
+                max_seconds = float(os.environ.get("VOICE_ENGINE_MAX_PHRASE_SECONDS", "25"))
+                max_reached = len(self._speech_buffer) * self.cfg.vad_frame_samples >= max_seconds * self.cfg.sample_rate
+                if self._is_recording_phrase and ((vad_event is not None and "end" in vad_event) or max_reached):
                     phrase_len = len(self._speech_buffer) * self.cfg.vad_frame_samples / float(self.cfg.sample_rate)
                     logger.info("VAD: конец речи. Фраза собрана, длина %.2f с.", phrase_len)
 
@@ -802,7 +820,7 @@ class AudioPlayer:
                 iface,
                 volume,
             )
-        return "aplay -q"
+        return ""
 
     @staticmethod
     def _get_wav_duration(wav_file_path: str) -> float:
@@ -813,10 +831,7 @@ class AudioPlayer:
 
     @staticmethod
     def _read_wav_bytes(wav_file_path: str) -> Tuple[bytes, int]:
-        with wave.open(wav_file_path, "rb") as wf:
-            audio_bytes = wf.readframes(wf.getnframes())
-            sample_rate = wf.getframerate()
-        return audio_bytes, sample_rate
+        return read_g1_wav(wav_file_path)
 
     def play(self, wav_file_path: str) -> None:
         path = Path(wav_file_path)
@@ -831,10 +846,13 @@ class AudioPlayer:
             played = False
             if self.g1_audio.client:
                 audio_bytes, sample_rate = self._read_wav_bytes(str(path))
+                start = time.monotonic()
                 played = self.g1_audio.play_stream(audio_bytes, sample_rate)
                 if played:
-                    time.sleep(duration_sec)
+                    time.sleep(max(0.0, duration_sec - (time.monotonic() - start)))
             if not played:
+                if not self.fallback_command:
+                    raise RuntimeError("G1 audio playback unavailable; check SDK and audio service")
                 self._play_with_command(str(path), duration_sec)
         finally:
             self.state.is_speaking = False
@@ -853,10 +871,9 @@ class AudioPlayer:
         try:
             result = subprocess.run(command, check=False, timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            logger.error("Audio fallback timeout after %.1f s: %s", timeout_s, " ".join(command))
-            return
+            raise RuntimeError("Audio fallback timed out")
         if result.returncode != 0:
-            logger.error("Audio fallback failed rc=%s: %s", result.returncode, " ".join(command))
+            raise RuntimeError("Audio fallback failed rc={}".format(result.returncode))
 
 
 class LocalAudioPlayer:
